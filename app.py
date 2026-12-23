@@ -482,6 +482,13 @@ def load_cycle(cycle_key: str) -> tuple[dict, str | None, bool]:
 
     try:
         return _read_json_dict(path, retries=5), None, False
+    except PermissionError:
+        err_msg = (
+            f"Cycle file <b>{os.path.basename(path)}</b> is currently in use or locked "
+            f"by another program (e.g. antivirus or backup tool). Saving is locked for this "
+            f"cycle to protect your data — close other programs and restart or re-select this cycle."
+        )
+        return {}, err_msg, True
     except Exception as e:
         print(f"[Notice] {path} cannot be read directly ({e}). Checking recovery options...")
 
@@ -2063,7 +2070,7 @@ class MainWindow(QMainWindow):
         self._dirty = False
         if notice:
             if self._load_error_locked:
-                QTimer.singleShot(0, lambda: DarkMessageBox.show_error(self, "Cycle File Corrupted", notice))
+                QTimer.singleShot(0, lambda: DarkMessageBox.show_error(self, "Cycle File Unavailable", notice))
             else:
                 QTimer.singleShot(0, lambda: DarkMessageBox.show_warning(self, "Cycle Restored From Backup", notice))
 
