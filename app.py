@@ -11,7 +11,7 @@ Features:
   6. Monthly summary with per-route totals
 """
 
-import sys, json, os, re, shutil, glob
+import sys, json, os, re, shutil, glob, time, uuid
 from datetime import date, datetime, timedelta
 from calendar import month_name, month_abbr, monthrange
 from urllib import request as urllib_req, parse as urllib_parse, error as urllib_error
@@ -288,15 +288,76 @@ def _cycle_file(cycle_key: str) -> str:
     return os.path.join(CYCLES_DIR, f"{cycle_key}.json")
 
 
-def load_meta() -> dict:
-    """Load metadata (active_cycle, theme, etc.)."""
-    if os.path.exists(META_FILE):
+def _replace_with_retry(src: str, dst: str, retries: int = 5):
+    for attempt in range(retries):
         try:
-            with open(META_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return {}
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt == retries - 1:
+                raise
+            time.sleep(0.05 * (2 ** attempt))
+
+
+def _atomic_write_json(path: str, data: dict):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.tmp_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        _replace_with_retry(tmp, path)
+    except Exception:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except Exception:
+                pass
+        raise
+
+
+def _atomic_copy_file(src: str, dst: str):
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    with open(src, "rb") as rf:
+        raw = rf.read()
+    tmp = f"{dst}.tmp_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+    try:
+        with open(tmp, "wb") as wf:
+            wf.write(raw)
+            wf.flush()
+            os.fsync(wf.fileno())
+        _replace_with_retry(tmp, dst)
+    except Exception:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except Exception:
+                pass
+        raise
+
+
+def _read_json_dict(path: str, retries: int = 5) -> dict:
+    for attempt in range(retries):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if not isinstance(loaded, dict):
+                raise ValueError("Top-level JSON is not an object")
+            return loaded
+        except PermissionError:
+            if attempt == retries - 1:
+                raise
+            time.sleep(0.05 * (2 ** attempt))
+    raise OSError(f"Could not read {path}")
+
+
+def _is_valid_json_dict(path: str) -> bool:
+    try:
+        _read_json_dict(path, retries=2)
+        return True
+    except Exception:
+        return False
 
 
 def _prune_backups(cycle_key: str):
@@ -326,39 +387,30 @@ def _prune_backups(cycle_key: str):
 
 
 def create_timed_backup(cycle_key: str, data: dict):
-    """Save a timestamped backup (called on 5-min timer and critical actions)."""
+    """Save a timestamped backup (called on 5-min timer and app close)."""
     if not cycle_key or not data:
         return
     try:
         os.makedirs(BACKUPS_DIR, exist_ok=True)
         now_str = datetime.now().strftime("%Y-%m-%d_%H%M")
-        base_name = f"{cycle_key}.json.{now_str}.bak"
-        backup_path = os.path.join(BACKUPS_DIR, base_name)
-        
+        backup_path = os.path.join(BACKUPS_DIR, f"{cycle_key}.json.{now_str}.bak")
         if not os.path.exists(backup_path):
-            tmp = backup_path + f".tmp_{os.getpid()}"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp, backup_path)
+            _atomic_write_json(backup_path, data)
             _prune_backups(cycle_key)
     except Exception as e:
         print(f"[Backup Error] {e}")
 
 
 def _rolling_backup(filepath: str):
-    """Daily timestamped backup for legacy compatibility."""
+    """Daily atomic backup."""
     if not os.path.exists(filepath):
         return
     os.makedirs(BACKUPS_DIR, exist_ok=True)
     today_tag = date.today().isoformat()
-    base_name = os.path.basename(filepath)
-    backup_name = f"{base_name}.{today_tag}.bak"
-    backup_path = os.path.join(BACKUPS_DIR, backup_name)
+    backup_path = os.path.join(BACKUPS_DIR, f"{os.path.basename(filepath)}.{today_tag}.bak")
     if not os.path.exists(backup_path):
         try:
-            shutil.copy2(filepath, backup_path)
+            _atomic_copy_file(filepath, backup_path)
         except Exception:
             pass
 
@@ -398,12 +450,17 @@ def _repair_corrupted_json(filepath: str) -> dict:
 def save_meta(meta: dict):
     """Atomic save for metadata with disk fsync."""
     _rolling_backup(META_FILE)
-    tmp = META_FILE + f".tmp_{os.getpid()}"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(meta, f, ensure_ascii=False, indent=2)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, META_FILE)
+    _atomic_write_json(META_FILE, meta)
+
+
+def load_meta() -> dict:
+    """Load metadata (active_cycle, theme, etc.)."""
+    if os.path.exists(META_FILE):
+        try:
+            return _read_json_dict(META_FILE, retries=3)
+        except Exception:
+            pass
+    return {}
 
 
 def _count_entries(data: dict) -> int:
@@ -417,101 +474,89 @@ def _count_entries(data: dict) -> int:
     return total
 
 
-def load_cycle(cycle_key: str) -> dict:
-    """Load cycle data. Only triggers recovery if the file is completely unreadable."""
+def load_cycle(cycle_key: str) -> tuple[dict, str | None, bool]:
+    """Load cycle data. Returns (data, notice_message, is_fatal_corruption)."""
     path = _cycle_file(cycle_key)
     if not os.path.exists(path):
-        return {}
+        return {}, None, False
 
-    # ── STANDARD PATH: 100% normal JSON load ─────────────────────────
-    # If the file is valid JSON, this is the ONLY code that runs.
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
+        return _read_json_dict(path, retries=5), None, False
     except Exception as e:
         print(f"[Notice] {path} cannot be read directly ({e}). Checking recovery options...")
 
-    # ── EMERGENCY PATH: File was damaged by sudden power loss ────────
-    # 1. Immediately preserve the exact damaged file for safety
+    # Preserve damaged file with a unique timestamp
     try:
-        shutil.copy2(path, path + ".damaged_original.bak")
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        _atomic_copy_file(path, f"{path}.damaged_{ts}.bak")
     except Exception:
         pass
 
-    candidates = []
+    # Prefer newest valid backup first (do NOT pick by highest entry count)
+    recovery_sources = []
 
-    # Candidate A: Auto-repaired text (strips null bytes, fixes cut-off arrays)
-    repaired = _repair_corrupted_json(path)
-    if repaired:
-        cnt = _count_entries(repaired)
-        if cnt > 0:
-            candidates.append((cnt, "repaired file content", repaired))
-
-    # Candidate B: Pre-save backup (.last_good.bak)
     last_good = path + ".last_good.bak"
-    if os.path.exists(last_good) and os.path.getsize(last_good) > 10:
+    if os.path.exists(last_good) and os.path.getsize(last_good) > 2:
+        recovery_sources.append(("last-good pre-save backup", last_good))
+
+    pattern = os.path.join(BACKUPS_DIR, f"{cycle_key}.json.*.bak")
+    for bfile in sorted(glob.glob(pattern), key=os.path.getmtime, reverse=True)[:10]:
+        if os.path.getsize(bfile) > 2:
+            recovery_sources.append((f"backup ({os.path.basename(bfile)})", bfile))
+
+    for source_label, candidate_path in recovery_sources:
         try:
-            with open(last_good, "r", encoding="utf-8") as f:
-                d = json.load(f)
-            cnt = _count_entries(d)
-            if cnt > 0:
-                candidates.append((cnt, "last-good pre-save backup", d))
+            d = _read_json_dict(candidate_path, retries=2)
+            if _count_entries(d) > 0:
+                _atomic_write_json(path, d)
+                msg = (
+                    f"Cycle <b>{cycle_key}</b> was damaged (likely due to a power cut) "
+                    f"and was restored from <b>{source_label}</b> "
+                    f"({_count_entries(d)} entries). Please verify your latest entries."
+                )
+                return d, msg, False
         except Exception:
             pass
 
-    # Candidate C: Most recent backups from htc_backups/
-    pattern = os.path.join(BACKUPS_DIR, f"{cycle_key}.json.*.bak")
-    for bfile in sorted(glob.glob(pattern), key=os.path.getmtime, reverse=True)[:5]:
-        if os.path.getsize(bfile) > 10:
-            try:
-                with open(bfile, "r", encoding="utf-8") as f:
-                    d = json.load(f)
-                cnt = _count_entries(d)
-                if cnt > 0:
-                    candidates.append((cnt, f"backup ({os.path.basename(bfile)})", d))
-            except Exception:
-                pass
+    # Last resort: repair truncated JSON
+    repaired = _repair_corrupted_json(path)
+    if isinstance(repaired, dict) and _count_entries(repaired) > 0:
+        _atomic_write_json(path, repaired)
+        msg = (
+            f"Cycle <b>{cycle_key}</b> was repaired from damaged file contents "
+            f"({_count_entries(repaired)} entries). Please verify your latest entries."
+        )
+        return repaired, msg, False
 
-    if candidates:
-        # Always pick whichever source preserved the HIGHEST number of entries!
-        candidates.sort(key=lambda c: c[0], reverse=True)
-        best_count, best_source, best_data = candidates[0]
-        print(f"[Recovery Safe] Restored {best_count} entries from {best_source}")
-        return best_data
-
-    return {}
+    err_msg = (
+        f"Cycle file <b>{os.path.basename(path)}</b> is corrupted and no valid backup "
+        f"could be restored. Saving is locked for this cycle to protect the damaged file."
+    )
+    return {}, err_msg, True
 
 
 def save_cycle(data: dict, cycle_key: str):
-    """Crash-proof save with disk fsync and empty-data protection."""
+    """Crash-proof atomic save with valid-file pre-save backup."""
     if not cycle_key:
         return
     path = _cycle_file(cycle_key)
-    
-    # SAFETY GUARD: Never overwrite an existing populated file with an empty dictionary
+
     if not data and os.path.exists(path) and os.path.getsize(path) > 10:
         try:
-            shutil.copy2(path, path + ".empty_prevented.bak")
+            _atomic_copy_file(path, path + ".empty_prevented.bak")
         except Exception:
             pass
         return
 
-    # Pre-save backup of current state
-    if os.path.exists(path) and os.path.getsize(path) > 10:
+    # Only overwrite .last_good.bak if the existing file on disk is valid JSON
+    if os.path.exists(path) and os.path.getsize(path) > 10 and _is_valid_json_dict(path):
         try:
-            shutil.copy2(path, path + ".last_good.bak")
+            _atomic_copy_file(path, path + ".last_good.bak")
         except Exception:
             pass
 
     _rolling_backup(path)
-    os.makedirs(CYCLES_DIR, exist_ok=True)
-    tmp = path + f".tmp_{os.getpid()}"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-        f.flush()
-        os.fsync(f.fileno())  # Physical write to disk; survives power cuts
-    os.replace(tmp, path)
-    create_timed_backup(cycle_key, data)
+    _atomic_write_json(path, data)
 
 
 def _migrate_legacy_to_cycles():
@@ -567,21 +612,41 @@ def data_key(route: str, cycle_str: str, date_str: str) -> str:
     return f"{route}|{cycle_str}|{date_str}"
 
 
+def normalize_supplier_id(sid: str) -> str:
+    s = str(sid).strip()
+    if not s:
+        return ""
+    return s.lstrip("0") or "0"
+
+
 def _migrate_slot(raw) -> list[dict]:
     if not isinstance(raw, list):
         return []
     result = []
     for item in raw:
         if isinstance(item, dict) and "amount" in item:
+            try:
+                amt = int(item["amount"])
+                rnd = int(item.get("round", 1))
+            except (ValueError, TypeError):
+                continue
+            if amt <= 0:
+                continue
             entry = {
-                "id": str(item.get("id", "")), 
-                "amount": int(item["amount"]),
-                "round": int(item.get("round", 1)),
+                "id": str(item.get("id", "")),
+                "amount": amt,
+                "round": rnd,
                 "note": str(item.get("note", ""))
             }
             result.append(entry)
         elif isinstance(item, (int, float)):
-            result.append({"id": "", "amount": int(item), "round": 1, "note": ""})
+            try:
+                amt = int(item)
+                if amt <= 0:
+                    continue
+                result.append({"id": "", "amount": amt, "round": 1, "note": ""})
+            except (ValueError, TypeError):
+                continue
     return result
 
 
@@ -903,6 +968,14 @@ class SearchDialog(QDialog):
         QApplication.instance().removeEventFilter(self)
         super().closeEvent(event)
 
+    def done(self, r):
+        from PyQt6.QtWidgets import QApplication
+        try:
+            QApplication.instance().removeEventFilter(self)
+        except Exception:
+            pass
+        super().done(r)
+
     def eventFilter(self, obj, event):
         from PyQt6.QtCore import QEvent
         from PyQt6.QtWidgets import QApplication, QComboBox
@@ -997,18 +1070,24 @@ class SearchDialog(QDialog):
         self._edit_item(data[0], data[1])
 
     def _delete_item(self, full_key: str, entry_idx: int):
+        if hasattr(self.parent(), '_is_future_cycle') and self.parent()._is_future_cycle():
+            return
         if DarkMessageBox.ask(self, "🗑 Delete Entry", "Are you sure you want to delete this specific entry?", yes_label="Delete", yes_role="danger", icon="warning"):
             entries = _migrate_slot(self._db.get(full_key, []))
             if 0 <= entry_idx < len(entries):
                 del entries[entry_idx]
                 self._db[full_key] = entries
+                self.parent()._dirty = True
                 self.parent()._save_db()
                 if hasattr(self.parent(), '_recalculate_local_reductions'):
                     self.parent()._recalculate_local_reductions()
+                self.parent()._update_calendar_highlights()
                 self.parent()._load_book()
                 self._trigger_search()
                 
     def _edit_item(self, full_key: str, entry_idx: int):
+        if hasattr(self.parent(), '_is_future_cycle') and self.parent()._is_future_cycle():
+            return
         entries = _migrate_slot(self._db.get(full_key, []))
         if not (0 <= entry_idx < len(entries)):
             return
@@ -1058,21 +1137,30 @@ class SearchDialog(QDialog):
         
         if dlg.exec() == QDialog.DialogCode.Accepted:
             new_sid = i_sid.text().strip()
-            amt_text = i_amt.text().strip().replace(",", "")
-            try:
-                new_amt = int(float(amt_text))
-            except ValueError:
+            if not new_sid:
+                DarkMessageBox.show_warning(self, "Missing Supplier ID", "Please enter a Supplier ID.")
                 return
-            if new_sid and new_amt > 0:
-                entries[entry_idx]["id"] = new_sid
-                entries[entry_idx]["amount"] = new_amt
-                entries[entry_idx]["note"] = i_note.text().strip()
-                self._db[full_key] = entries
-                self.parent()._save_db()
-                if hasattr(self.parent(), '_recalculate_local_reductions'):
-                    self.parent()._recalculate_local_reductions()
-                self.parent()._load_book()
-                self._trigger_search()
+            val = self.parent()._parse_amount(i_amt.text())
+            if val is None:
+                DarkMessageBox.show_warning(self, "Invalid Amount", "Please enter a valid whole-number amount greater than 0.")
+                return
+            old_sid = str(entry.get("id", ""))
+            if normalize_supplier_id(new_sid) != normalize_supplier_id(old_sid) and not self.parent()._handle_dup_check(new_sid, i_sid):
+                return
+            if self.parent()._is_debt_supplier(new_sid):
+                self.parent()._show_debt_warning(new_sid)
+                return
+            entries[entry_idx]["id"] = new_sid
+            entries[entry_idx]["amount"] = val
+            entries[entry_idx]["note"] = i_note.text().strip()
+            self._db[full_key] = entries
+            self.parent()._dirty = True
+            self.parent()._save_db()
+            if hasattr(self.parent(), '_recalculate_local_reductions'):
+                self.parent()._recalculate_local_reductions()
+            self.parent()._update_calendar_highlights()
+            self.parent()._load_book()
+            self._trigger_search()
                 
     # Dragging logic
     def mousePressEvent(self, e):
@@ -1210,46 +1298,64 @@ def _migrate_to_cycle_keys(db: dict) -> dict:
 # ── Web App Fetcher ──────────────────────────────────────────────────
 
 class WebAppFetcher(QThread):
-    finished = pyqtSignal(dict)
+    data_ready = pyqtSignal(dict)
 
-    def __init__(self, cycle_key: str = None):
+    def __init__(self, cycle_key: str = None, request_id: int = 0,
+                 server_url: str = "http://192.168.1.10:8000",
+                 username: str = "operator", password: str = "operator123"):
         super().__init__()
         self.cycle_key = cycle_key
+        self.request_id = request_id
+        self.server_url = (server_url or "http://192.168.1.10:8000").rstrip("/")
+        self.username = username
+        self.password = password
 
     def run(self):
-        result = {"success": False, "total_payable": 0.0, "suppliers": {}, "error": "", "cycle_key": self.cycle_key}
+        result = {
+            "success": False, "total_payable": 0.0, "suppliers": {},
+            "error": "", "cycle_key": self.cycle_key, "request_id": self.request_id,
+        }
         try:
             cj = CookieJar()
             opener = urllib_req.build_opener(urllib_req.HTTPCookieProcessor(cj))
-            
-            # Try localhost first (app runs on same PC as server)
+
+            # Original working fallback order: localhost -> 127.0.0.1 -> configured LAN IP (192.168.1.10)
             base_url = "http://localhost:8000"
             try:
-                opener.open(f"{base_url}/login", timeout=2)
+                with opener.open(f"{base_url}/login", timeout=2):
+                    pass
             except Exception:
                 try:
                     base_url = "http://127.0.0.1:8000"
-                    opener.open(f"{base_url}/login", timeout=2)
+                    with opener.open(f"{base_url}/login", timeout=2):
+                        pass
                 except Exception:
-                    base_url = "http://192.168.1.5:8000"
-                
+                    base_url = self.server_url
+
             login_url = f"{base_url}/login"
-            data = urllib_parse.urlencode({"username": "operator", "password": "operator123"}).encode('utf-8')
+            data = urllib_parse.urlencode(
+                {"username": self.username, "password": self.password}
+            ).encode("utf-8")
             req = urllib_req.Request(login_url, data=data)
-            opener.open(req, timeout=5)
-            
+            with opener.open(req, timeout=10):
+                pass
+
             api_url = f"{base_url}/api/operator/payments"
             if self.cycle_key:
-                api_url += f"?period_str={self.cycle_key}"
-            resp = opener.open(api_url, timeout=30)
-            data_json = json.loads(resp.read().decode('utf-8'))
-            
-            result["total_payable"] = float(data_json.get("total_payable", 0.0))
-            result["suppliers"] = {str(r["supplier_id"]).strip(): float(r["net_payable"]) for r in data_json.get("rows", [])}
+                api_url += f"?period_str={urllib_parse.quote(self.cycle_key)}"
+            with opener.open(api_url, timeout=30) as resp:
+                data_json = json.loads(resp.read().decode("utf-8"))
+
+            result["total_payable"] = float(data_json.get("total_payable") or 0.0)
+            result["suppliers"] = {
+                str(r["supplier_id"]).strip(): float(r["net_payable"])
+                for r in data_json.get("rows", [])
+                if r.get("net_payable") is not None
+            }
             result["success"] = True
         except Exception as e:
             result["error"] = str(e)
-        self.finished.emit(result)
+        self.data_ready.emit(result)
 
 
 # ── Custom Title Bar ─────────────────────────────────────────────────
@@ -1318,6 +1424,10 @@ class MainWindow(QMainWindow):
         self._meta = load_meta()
         self._current_cycle_key = None  # Set after sidebar is built
         self._db = {}  # Will be loaded after cycle controls exist
+        self._dirty = False
+        self._load_error_locked = False
+        self._fetch_seq = 0
+        self._active_fetchers = []
 
         root = QWidget()
         root.setObjectName("centralWidget")
@@ -1378,8 +1488,11 @@ class MainWindow(QMainWindow):
     def _run_periodic_backup(self):
         """5-minute background backup: forces disk sync and saves a timestamped snapshot."""
         try:
-            if hasattr(self, '_current_cycle_key') and self._current_cycle_key and self._db:
+            if getattr(self, '_load_error_locked', False):
+                return
+            if getattr(self, '_dirty', False):
                 self._save_db()
+            if hasattr(self, '_current_cycle_key') and self._current_cycle_key and self._db:
                 create_timed_backup(self._current_cycle_key, self._db)
         except Exception:
             pass
@@ -1387,46 +1500,66 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event):
         """Ensure full save and snapshot before closing."""
         try:
-            self._save_db()
-            if hasattr(self, '_current_cycle_key') and self._current_cycle_key and self._db:
-                create_timed_backup(self._current_cycle_key, self._db)
+            if hasattr(self, '_backup_timer'):
+                self._backup_timer.stop()
+            if not getattr(self, '_load_error_locked', False):
+                if getattr(self, '_dirty', False):
+                    self._save_db()
+                if getattr(self, '_current_cycle_key', None) and self._db:
+                    create_timed_backup(self._current_cycle_key, self._db)
+            for f in list(getattr(self, '_active_fetchers', [])):
+                try:
+                    f.data_ready.disconnect(self._on_fetch_finished)
+                except Exception:
+                    pass
+                if f.isRunning():
+                    f.wait(1500)
         except Exception:
             pass
         super().closeEvent(event)
 
     def _fetch_web_app_data(self):
-        if hasattr(self, '_fetcher') and self._fetcher.isRunning():
-            return
+        self._fetch_seq += 1
+        seq = self._fetch_seq
         if hasattr(self, '_to_pay_total'):
             self._to_pay_total.setText("Fetching...")
             self._to_pay_total.setStyleSheet("font-size:24px; color:#aaaaaa;")
-        
+
         ck = self._cycle_key() if hasattr(self, '_cycle_month') else None
-        self._fetcher = WebAppFetcher(ck)
-        self._fetcher.finished.connect(self._on_fetch_finished)
-        self._fetcher.start()
+        server_url = self._meta.get("server_url", "http://192.168.1.10:8000").strip() or "http://192.168.1.10:8000"
+        user = self._meta.get("api_username", "operator")
+        pwd = self._meta.get("api_password", "operator123")
+
+        fetcher = WebAppFetcher(ck, request_id=seq, server_url=server_url, username=user, password=pwd)
+        fetcher.data_ready.connect(self._on_fetch_finished)
+        fetcher.finished.connect(lambda f=fetcher: self._cleanup_fetcher(f))
+        self._active_fetchers.append(fetcher)
+        fetcher.start()
+
+    def _cleanup_fetcher(self, fetcher: WebAppFetcher):
+        if fetcher in self._active_fetchers:
+            self._active_fetchers.remove(fetcher)
+        fetcher.deleteLater()
 
     def _on_fetch_finished(self, result):
         if not hasattr(self, '_to_pay_total'):
             return
-            
-        # If the user changed the cycle while this fetch was happening
         current_ck = self._cycle_key() if hasattr(self, '_cycle_month') else None
-        if result.get("cycle_key") != current_ck:
-            # Re-trigger fetch for the new correct cycle
-            self._fetch_web_app_data()
+        if result.get("request_id") != self._fetch_seq or result.get("cycle_key") != current_ck:
             return
-            
+
         if result["success"]:
             self._web_app_suppliers = result["suppliers"]
             self._web_app_total = result["total_payable"]
             self._web_app_fetched = True
             self._recalculate_local_reductions()
         else:
+            self._web_app_fetched = False
+            self._web_app_suppliers = {}
+            self._web_app_total = 0.0
             err = result.get("error", "")
             self._to_pay_total.setText(f"Offline ({err})")
             self._to_pay_total.setStyleSheet("font-size:16px; color:#ffaaaa;")
-            print("Fetch Error:", err)
 
     def _recalculate_local_reductions(self):
         ck = self._cycle_key()
@@ -1454,6 +1587,8 @@ class MainWindow(QMainWindow):
 
         self._to_pay_btn.setVisible(True)
         self._to_pay_total.setVisible(True)
+        if not getattr(self, '_web_app_fetched', False):
+            return
         current_display = self._web_app_total - self._web_app_local_reductions
         if current_display < 0:
             current_display = 0.0
@@ -1906,15 +2041,31 @@ class MainWindow(QMainWindow):
 
     def _save_db(self):
         """Save current cycle data to its file."""
+        if getattr(self, '_load_error_locked', False):
+            DarkMessageBox.show_error(
+                self,
+                "Saving Locked",
+                "Saving is locked because this cycle file is corrupted and could not be recovered. "
+                "Data has not been saved to prevent overwriting the damaged file."
+            )
+            return
         if self._current_cycle_key:
             save_cycle(self._db, self._current_cycle_key)
+            self._dirty = False
 
     def _load_cycle_data(self, cycle_key: str):
-        """Save current cycle and load a new one."""
+        """Save current cycle if dirty and load a new one."""
         if self._current_cycle_key and self._current_cycle_key != cycle_key:
-            save_cycle(self._db, self._current_cycle_key)
+            if getattr(self, '_dirty', False) and not getattr(self, '_load_error_locked', False):
+                save_cycle(self._db, self._current_cycle_key)
         self._current_cycle_key = cycle_key
-        self._db = load_cycle(cycle_key)
+        self._db, notice, self._load_error_locked = load_cycle(cycle_key)
+        self._dirty = False
+        if notice:
+            if self._load_error_locked:
+                QTimer.singleShot(0, lambda: DarkMessageBox.show_error(self, "Cycle File Corrupted", notice))
+            else:
+                QTimer.singleShot(0, lambda: DarkMessageBox.show_warning(self, "Cycle Restored From Backup", notice))
 
     def _close_book(self):
         act_y, act_m = self._get_active_cycle()
@@ -2002,18 +2153,27 @@ class MainWindow(QMainWindow):
         act_y, act_m = self._get_active_cycle()
         self._year_value = act_y
         self._year_label.setText(str(self._year_value))
-        self.date_edit.setDate(QDate.currentDate())
         mi = self._cycle_month.findData(act_m)
         if mi >= 0:
             self._cycle_month.blockSignals(True)
             self._cycle_month.setCurrentIndex(mi)
             self._cycle_month.blockSignals(False)
-            self._on_cycle_changed()
+        self._sync_date_to_cycle()
+        self.date_edit.setDate(QDate.currentDate())
+        self._on_cycle_changed()
 
     def _on_cycle_changed(self):
         if hasattr(self, '_cycle_month_label'):
             m = self._cycle_month.currentData()
             self._cycle_month_label.setText(month_name[m].upper())
+        self._web_app_fetched = False
+        self._web_app_suppliers = {}
+        self._web_app_total = 0.0
+        self._web_app_local_reductions = 0.0
+        if hasattr(self, '_b_id'):
+            self._b_id.clear()
+            self._b_amt.clear()
+            self._b_note.clear()
         self._load_cycle_data(self._cycle_key())
         self._sync_date_to_cycle()
         self._update_calendar_highlights()
@@ -2037,6 +2197,10 @@ class MainWindow(QMainWindow):
         self._go_current_cycle()
 
     def _on_date_changed(self):
+        if hasattr(self, '_b_id'):
+            self._b_id.clear()
+            self._b_amt.clear()
+            self._b_note.clear()
         self._refresh_current_page()
 
     def _update_calendar_highlights(self):
@@ -2064,7 +2228,13 @@ class MainWindow(QMainWindow):
         self._cycle_calendar.set_highlighted_dates(highlighted)
 
     def _update_cycle_banner(self):
-        if self._is_current_cycle():
+        is_locked_err = getattr(self, '_load_error_locked', False)
+        if is_locked_err:
+            self.cycle_banner.setStyleSheet("color: #ffffff; font-weight: bold; font-size: 14px; background-color: rgba(200,40,40,0.9); padding: 10px;")
+            self.cycle_banner.setText("⛔ CORRUPTED CYCLE FILE: Editing and saving are locked to protect existing data.")
+            self.cycle_banner.setVisible(True)
+            is_future = False
+        elif self._is_current_cycle():
             self.cycle_banner.setVisible(False)
             is_future = False
         else:
@@ -2083,15 +2253,26 @@ class MainWindow(QMainWindow):
                 self.cycle_banner.setText(f"⚠  EDITING PAST CYCLE: {label}")
             self.cycle_banner.setVisible(True)
             
-        # Lock inputs if future
-        lock = not is_future
+        # Lock inputs if future or corrupted
+        lock = not is_future and not is_locked_err
         if hasattr(self, '_b_id'):
             self._b_id.setEnabled(lock)
             self._b_amt.setEnabled(lock)
             self._b_note.setEnabled(lock)
             self._route_combo.setEnabled(lock)
             self._round_combo.setEnabled(lock)
-            if is_future:
+            if hasattr(self, '_btn_edit_selected'):
+                self._btn_edit_selected.setEnabled(lock)
+            if hasattr(self, '_btn_move_selected'):
+                self._btn_move_selected.setEnabled(lock)
+            if hasattr(self, '_btn_delete_selected'):
+                self._btn_delete_selected.setEnabled(lock)
+
+            if is_locked_err:
+                self._b_id.setPlaceholderText("Locked (Corrupted cycle file)")
+                self._b_amt.setPlaceholderText("")
+                self._b_note.setPlaceholderText("")
+            elif is_future:
                 self._b_id.setPlaceholderText("Locked (Close Book first)")
                 self._b_amt.setPlaceholderText("")
                 self._b_note.setPlaceholderText("")
@@ -2105,7 +2286,8 @@ class MainWindow(QMainWindow):
     def _check_dup(self, sid: str, cycle: str) -> tuple[bool, str, int, str]:
         """Scan all dates in the cycle for duplicate supplier ID.
         Returns (found, route, amount, note)."""
-        if not sid or not cycle:
+        norm_sid = normalize_supplier_id(sid)
+        if not norm_sid or not cycle:
             return (False, "", 0, "")
         for key, entries in self._db.items():
             if "|" not in key:
@@ -2116,7 +2298,7 @@ class MainWindow(QMainWindow):
                 if c != cycle:
                     continue
                 for entry in _migrate_slot(entries):
-                    if entry["id"] == sid:
+                    if normalize_supplier_id(entry.get("id", "")) == norm_sid:
                         return (True, r, entry["amount"], entry.get("note", ""))
         return (False, "", 0, "")
 
@@ -2154,12 +2336,10 @@ class MainWindow(QMainWindow):
 
     def _parse_amount(self, text: str) -> int | None:
         cleaned = text.strip().replace(",", "").replace(" ", "")
-        if not cleaned: return None
-        try:
-            v = int(float(cleaned))
-            return v if v > 0 else None
-        except ValueError:
+        if not cleaned or not cleaned.isdigit():
             return None
+        v = int(cleaned)
+        return v if v > 0 else None
 
     # ── Book logic ─────────────────────────────────────────────────────
 
@@ -2224,17 +2404,6 @@ class MainWindow(QMainWindow):
         if hasattr(self, '_is_future_cycle') and self._is_future_cycle():
             return
         selected = self._get_selected_rows_data()
-        
-        # Fallback to logically highlighted row if no checkbox is checked
-        if not selected:
-            row = self._book_table.currentRow()
-            if row >= 0:
-                item = self._book_table.item(row, 0)
-                if item:
-                    data = item.data(Qt.ItemDataRole.UserRole)
-                    if data:
-                        selected.append(data)
-                        
         if not selected:
             DarkMessageBox.show_warning(self, "Delete Entries", "Please select at least one entry to delete.")
             return
@@ -2256,9 +2425,11 @@ class MainWindow(QMainWindow):
                 self._db[key] = entries
                 
             if deleted_anything:
+                self._dirty = True
                 self._save_db()
                 if hasattr(self, '_recalculate_local_reductions'):
                     self._recalculate_local_reductions()
+                self._update_calendar_highlights()
                 self._load_book()
 
     def _on_move_selected(self):
@@ -2410,31 +2581,40 @@ class MainWindow(QMainWindow):
         target_route = route_combo.currentData()
         target_round = round_combo.currentData()  # 0 = keep original
 
-        # Group selected entries by their source route
         moved = 0
         for src_route in set(r for r, _ in selected):
             src_key = data_key(src_route, self._cycle_key(), self._date_str())
             src_entries = _migrate_slot(self._db.get(src_key, []))
             indices = sorted([ei for r, ei in selected if r == src_route], reverse=True)
 
-            dst_key = data_key(target_route, self._cycle_key(), self._date_str())
-            dst_entries = _migrate_slot(self._db.get(dst_key, []))
-
-            for ei in indices:
-                if 0 <= ei < len(src_entries):
-                    entry = src_entries.pop(ei)
-                    if target_round > 0:
-                        entry["round"] = target_round
-                    dst_entries.append(entry)
-                    moved += 1
-
-            self._db[src_key] = src_entries
-            self._db[dst_key] = dst_entries
+            if src_route == target_route:
+                if target_round > 0:
+                    for ei in indices:
+                        if 0 <= ei < len(src_entries):
+                            src_entries[ei]["round"] = target_round
+                            moved += 1
+                self._db[src_key] = src_entries
+            else:
+                dst_key = data_key(target_route, self._cycle_key(), self._date_str())
+                dst_entries = _migrate_slot(self._db.get(dst_key, []))
+                moved_items = []
+                for ei in indices:
+                    if 0 <= ei < len(src_entries):
+                        entry = src_entries.pop(ei)
+                        if target_round > 0:
+                            entry["round"] = target_round
+                        moved_items.append(entry)
+                        moved += 1
+                dst_entries.extend(reversed(moved_items))
+                self._db[src_key] = src_entries
+                self._db[dst_key] = dst_entries
 
         if moved > 0:
+            self._dirty = True
             self._save_db()
             if hasattr(self, '_recalculate_local_reductions'):
                 self._recalculate_local_reductions()
+            self._update_calendar_highlights()
             self._load_book()
 
     def _on_table_delete_pressed(self):
@@ -2645,18 +2825,28 @@ class MainWindow(QMainWindow):
             
             if dlg.exec() == QDialog.DialogCode.Accepted:
                 new_sid = inp_sid.text().strip()
+                if not new_sid:
+                    DarkMessageBox.show_warning(self, "Missing Supplier ID", "Please enter a Supplier ID before saving.")
+                    return
                 val = self._parse_amount(inp_amt.text())
-                if val is not None and new_sid:
-                    if new_sid != entry["id"] and not self._handle_dup_check(new_sid, inp_sid):
-                        return
-                    entries[entry_idx]["id"] = new_sid
-                    entries[entry_idx]["amount"] = val
-                    entries[entry_idx]["note"] = inp_note.text().strip()
-                    self._db[key] = entries
-                    self._save_db()
-                    if hasattr(self, '_recalculate_local_reductions'):
-                        self._recalculate_local_reductions()
-                    self._load_book()
+                if val is None:
+                    DarkMessageBox.show_warning(self, "Invalid Amount", "Please enter a valid whole-number amount greater than 0.")
+                    return
+                if normalize_supplier_id(new_sid) != normalize_supplier_id(entry["id"]) and not self._handle_dup_check(new_sid, inp_sid):
+                    return
+                if self._is_debt_supplier(new_sid):
+                    self._show_debt_warning(new_sid)
+                    return
+                entries[entry_idx]["id"] = new_sid
+                entries[entry_idx]["amount"] = val
+                entries[entry_idx]["note"] = inp_note.text().strip()
+                self._db[key] = entries
+                self._dirty = True
+                self._save_db()
+                if hasattr(self, '_recalculate_local_reductions'):
+                    self._recalculate_local_reductions()
+                self._update_calendar_highlights()
+                self._load_book()
 
     def _delete_entry(self, route: str, entry_idx: int):
         if hasattr(self, '_is_future_cycle') and self._is_future_cycle():
@@ -2669,9 +2859,11 @@ class MainWindow(QMainWindow):
             if 0 <= entry_idx < len(entries):
                 del entries[entry_idx]
                 self._db[key] = entries
+                self._dirty = True
                 self._save_db()
                 if hasattr(self, '_recalculate_local_reductions'):
                     self._recalculate_local_reductions()
+                self._update_calendar_highlights()
                 self._load_book()
 
     def _lookup_supplier_net(self, sid: str):
@@ -2680,15 +2872,16 @@ class MainWindow(QMainWindow):
         Returns the net_payable value if found, or None if not found."""
         if not sid or not hasattr(self, '_web_app_suppliers') or not self._web_app_suppliers:
             return None
+        norm_sid = normalize_supplier_id(sid)
+        if not norm_sid:
+            return None
         # 1. Try exact match first
         net = self._web_app_suppliers.get(sid, None)
         if net is not None:
             return net
-        # 2. Normalize: strip leading zeros and compare
-        sid_norm = sid.lstrip('0') or '0'
+        # 2. Normalized match
         for api_id, api_net in self._web_app_suppliers.items():
-            api_norm = api_id.lstrip('0') or '0'
-            if sid_norm == api_norm:
+            if normalize_supplier_id(api_id) == norm_sid:
                 return api_net
         return None
 
@@ -2734,8 +2927,14 @@ class MainWindow(QMainWindow):
             return
         route = self._current_route()
         sid = self._b_id.text().strip()
+        if not sid:
+            DarkMessageBox.show_warning(self, "Missing Supplier ID", "Please enter a Supplier ID before saving.")
+            self._b_id.setFocus()
+            return
         val = self._parse_amount(self._b_amt.text())
         if val is None:
+            DarkMessageBox.show_warning(self, "Invalid Amount", "Please enter a valid whole-number amount greater than 0.")
+            self._b_amt.setFocus()
             return
         if not self._handle_dup_check(sid, self._b_id):
             return
@@ -2748,9 +2947,11 @@ class MainWindow(QMainWindow):
         entries = _migrate_slot(self._db.get(key, []))
         entries.append({"id": sid, "amount": val, "round": rnd, "note": self._b_note.text().strip()})
         self._db[key] = entries
+        self._dirty = True
         self._save_db()
         if hasattr(self, '_recalculate_local_reductions'):
             self._recalculate_local_reductions()
+        self._update_calendar_highlights()
         self._b_id.clear(); self._b_amt.clear(); self._b_note.clear(); self._b_id.setFocus()
         self._load_book()
 
@@ -2990,11 +3191,13 @@ class MainWindow(QMainWindow):
             for key, entries in self._db.items():
                 if "|" not in key:
                     continue
-                r, kd = key.split("|", 1)
-                if r == route and kd[:7] == ck:
-                    slot = _migrate_slot(entries)
-                    route_total += sum(e["amount"] for e in slot)
-                    route_count += len(slot)
+                parts = key.split("|")
+                if len(parts) == 3:
+                    r, c, _ = parts
+                    if r == route and c == ck:
+                        slot = _migrate_slot(entries)
+                        route_total += sum(e["amount"] for e in slot)
+                        route_count += len(slot)
             grand += route_total
             if route in self._sum_values:
                 self._sum_values[route].setText(f"Rs. {route_total:,}")
@@ -3014,7 +3217,7 @@ def resource_path(relative_path):
     """Get path to resource, works for dev and for PyInstaller bundle."""
     if hasattr(sys, '_MEIPASS'):
         return os.path.join(sys._MEIPASS, relative_path)
-    return os.path.join(os.path.abspath("."), relative_path)
+    return os.path.join(_APP_DIR, relative_path)
 
 
 _single_instance_mutex = None
@@ -3024,24 +3227,41 @@ def main():
     global _single_instance_mutex
 
     # ── Single Instance Enforcement (Windows Mutex) ──────────────────────
-    try:
-        import ctypes
-        from ctypes import wintypes
-        ERROR_ALREADY_EXISTS = 183
-        kernel32 = ctypes.windll.kernel32
-        user32 = ctypes.windll.user32
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
 
-        # Create named system-wide mutex
-        _single_instance_mutex = kernel32.CreateMutexW(None, False, "HTC_CashFlow_SingleInstance_Mutex")
-        if kernel32.GetLastError() == ERROR_ALREADY_EXISTS:
-            # App is already running: find and bring the existing window to front
-            hwnd = user32.FindWindowW(None, "HTC — Cash Flow")
-            if hwnd:
-                user32.ShowWindow(hwnd, 9)  # SW_RESTORE (un-minimize if minimized)
-                user32.SetForegroundWindow(hwnd)
-            sys.exit(0)
-    except Exception:
-        pass
+            ERROR_ALREADY_EXISTS = 183
+            SW_RESTORE = 9
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+            kernel32.CreateMutexW.restype = wintypes.HANDLE
+
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+            user32.FindWindowW.restype = wintypes.HWND
+            user32.IsIconic.argtypes = [wintypes.HWND]
+            user32.IsIconic.restype = wintypes.BOOL
+            user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+            user32.ShowWindow.restype = wintypes.BOOL
+            user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+            user32.SetForegroundWindow.restype = wintypes.BOOL
+
+            _single_instance_mutex = kernel32.CreateMutexW(None, False, "HTC_CashFlow_SingleInstance_Mutex")
+            if _single_instance_mutex and ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
+                try:
+                    hwnd = user32.FindWindowW(None, "HTC — Cash Flow")
+                    if hwnd:
+                        if user32.IsIconic(hwnd):
+                            user32.ShowWindow(hwnd, SW_RESTORE)
+                        user32.SetForegroundWindow(hwnd)
+                except Exception:
+                    pass
+                sys.exit(0)
+        except Exception:
+            pass
 
     # Windows taskbar: set AppUserModelID BEFORE QApplication
     # so Windows associates our icon with the taskbar entry.
